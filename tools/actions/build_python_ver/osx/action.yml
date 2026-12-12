@@ -23,7 +23,7 @@ runs:
   - name: env args
     if: ${{ inputs.arch == 'x64' }}
     run: |
-      echo "CMAKE_PYACT_EXTRA_ARGS=-DCMAKE_OSX_DEPLOYMENT_TARGET=10.9 -DPYTHON3_WHEEL_EXTRA_ARGS='--plat-name=macosx-10.9-x86_64' -DOPENSSL_ROOT_DIR=/usr/local/opt/openssl" >> $GITHUB_ENV
+      echo "CMAKE_PYACT_EXTRA_ARGS=-DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=10.9 -DPYTHON3_WHEEL_EXTRA_ARGS='--plat-name=macosx-10.9-x86_64' -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-osx-static-release" >> $GITHUB_ENV
     shell: bash
   - name: env args
     if: ${{ inputs.arch == 'arm64' }}
