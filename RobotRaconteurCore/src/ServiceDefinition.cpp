@@ -3632,8 +3632,11 @@ std::vector<std::string> GetServiceNames(const RR_SHARED_PTR<ServiceDefinition>&
     return o;
 }
 
+// importeddefs_names holds the names of the imported definitions that were already looked at, so that they are
+// not collected again for each using
 void VerifyUsing(UsingDefinition& e, const RR_SHARED_PTR<ServiceDefinition>& def,
-                 std::vector<RR_SHARED_PTR<ServiceDefinition> >& importeddefs)
+                 std::vector<RR_SHARED_PTR<ServiceDefinition> >& importeddefs,
+                 std::map<std::string, std::set<std::string> >& importeddefs_names)
 {
     VerifyName(e.UnqualifiedName, def, e.ParseInfo);
     static boost::regex r(RR_QUALIFIED_TYPE_REGEX);
@@ -3644,17 +3647,29 @@ void VerifyUsing(UsingDefinition& e, const RR_SHARED_PTR<ServiceDefinition>& def
 
     boost::tuple<boost::string_ref, boost::string_ref> s1 = SplitQualifiedName(e.QualifiedName);
 
-    BOOST_FOREACH (const RR_SHARED_PTR<ServiceDefinition>& d1, importeddefs)
+    std::map<std::string, std::set<std::string> >::iterator e_names = importeddefs_names.find(s1.get<0>().to_string());
+    if (e_names == importeddefs_names.end())
     {
-        if (s1.get<0>() == d1->Name)
+        BOOST_FOREACH (const RR_SHARED_PTR<ServiceDefinition>& d1, importeddefs)
         {
-            std::vector<std::string> importeddefs_names = GetServiceNames(d1);
-            if (boost::range::find(importeddefs_names, s1.get<1>()) == importeddefs_names.end())
+            if (s1.get<0>() == d1->Name)
             {
-                throw ServiceDefinitionVerifyException("Using \"" + e.QualifiedName + "\" is invalid", e.ParseInfo);
+                std::vector<std::string> names = GetServiceNames(d1);
+                e_names = importeddefs_names
+                              .insert(std::make_pair(d1->Name, std::set<std::string>(names.begin(), names.end())))
+                              .first;
+                break;
             }
-            return;
         }
+    }
+
+    if (e_names != importeddefs_names.end())
+    {
+        if (e_names->second.count(s1.get<1>().to_string()) == 0)
+        {
+            throw ServiceDefinitionVerifyException("Using \"" + e.QualifiedName + "\" is invalid", e.ParseInfo);
+        }
+        return;
     }
 
     throw ServiceDefinitionVerifyException("Using \"" + e.QualifiedName + "\" is invalid", e.ParseInfo);
@@ -5015,6 +5030,7 @@ ROBOTRACONTEUR_CORE_API void VerifyServiceDefinitions(const std::vector<RR_SHARE
                                  "Service definition standard version 0.9 or greater required for \"using\" keyword");
         }
 
+        std::map<std::string, std::set<std::string> > importeddefs_names;
         BOOST_FOREACH (RR_SHARED_PTR<UsingDefinition>& ee, e->Using)
         {
             std::string name = ee->UnqualifiedName;
@@ -5022,7 +5038,7 @@ ROBOTRACONTEUR_CORE_API void VerifyServiceDefinitions(const std::vector<RR_SHARE
                 throw ServiceDefinitionVerifyException("Service definition \"" + e->Name +
                                                            "\" contains multiple high level names \"" + name + "\"",
                                                        ee->ParseInfo);
-            VerifyUsing(*ee, e, importeddefs);
+            VerifyUsing(*ee, e, importeddefs, importeddefs_names);
             names.insert(name);
         }
 

@@ -1227,6 +1227,60 @@ TEST(JsonCodec, EmbeddedServiceDefinitionNestingDepth)
     }
 }
 
+// A document with two embedded service definitions and a double value
+static std::string TwoRobdefDocument(const std::string& robdef1, const std::string& robdef2)
+{
+    std::ostringstream doc;
+    doc << "{\"$type\":\"double\",\"$robotraconteur-robdef\":[";
+    json::WriteJsonString(doc, robdef1.data(), robdef1.size());
+    doc << ",";
+    json::WriteJsonString(doc, robdef2.data(), robdef2.size());
+    doc << "],\"$value\":1}";
+    return doc.str();
+}
+
+// Verifying a using statement collected all the names of the imported definition again each time: 20000 usings
+// of 20000 structs, a 1 MB document, took 10 seconds. A document of 80000 usings and structs is about 6 MB
+TEST(JsonCodec, EmbeddedServiceDefinitionManyUsing)
+{
+    const size_t n = 80000;
+    const std::string head2 = "service experimental.manyusing2\nstdver 0.10\nimport experimental.manyusing1\n";
+    std::string a = "service experimental.manyusing1\nstdver 0.10\n";
+    std::string b = head2;
+    for (size_t i = 0; i < n; i++)
+    {
+        std::string num = boost::lexical_cast<std::string>(i);
+        a += "struct s" + num + "\nfield double a\nend\n";
+        b += "using experimental.manyusing1.s" + num + "\n";
+    }
+    b += "struct t\nfield s7 a\nend\n";
+    std::string doc = TwoRobdefDocument(a, b);
+
+    JsonCodec codec;
+    std::string type;
+    std::clock_t t0 = std::clock();
+    EXPECT_NO_THROW(codec.DecodeDocument(doc, type));
+    double seconds = static_cast<double>(std::clock() - t0) / CLOCKS_PER_SEC;
+    // About 75 seconds before the fix and 1 second after, in a Release build
+    EXPECT_LT(seconds, 20.0) << "document of " << doc.size() << " bytes";
+
+    // A using of a name that the imported definition does not have, or of a definition that is not imported, is
+    // still rejected
+    const std::string small1 = "service experimental.manyusing1\nstdver 0.10\nstruct s1\nfield double a\nend\n";
+    const std::string tail2 = "struct t\nfield double a\nend\n";
+    EXPECT_NO_THROW(
+        codec.DecodeDocument(TwoRobdefDocument(small1, head2 + "using experimental.manyusing1.s1\n" + tail2), type));
+    const char* bad[] = {"using experimental.manyusing1.nosuch\n", "using experimental.manyusing3.s1\n"};
+    for (size_t i = 0; i < 2; i++)
+    {
+        EXPECT_THROW(
+            codec.DecodeDocument(
+                TwoRobdefDocument(small1, head2 + "using experimental.manyusing1.s1\n" + bad[i] + tail2), type),
+            InvalidArgumentException)
+            << bad[i];
+    }
+}
+
 TEST(JsonCodec, StreamsAndJsonLines)
 {
     JsonCodec c = MakeCodec();
