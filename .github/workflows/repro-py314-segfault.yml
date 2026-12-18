@@ -1,0 +1,103 @@
+name: repro-py314-segfault
+
+# Throwaway: loop the Python 3.14 pytest run on macOS arm64 until it crashes, to reproduce the segfault in
+# SwigDirector_AsyncVoidNoErrReturnDirector::handler seen in run 50385666490 (job 155449972740).
+#
+# The crash was on a thread pool thread of the session-scoped test server (ServiceTest.py timers call
+# PipeBroadcaster.AsyncSendPacket ~8000x/s) while test_subscription_director_release shut down its client node.
+# Each iteration runs the entire pytest suite, as ctest does.
+
+on:
+  push:
+    branches:
+    - repro-py314-director-segfault
+  workflow_dispatch:
+
+concurrency:
+  group: repro-py314-segfault
+  cancel-in-progress: true
+
+jobs:
+  repro:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+        - full
+        - full-malloc-debug
+    runs-on: macos-15
+    timeout-minutes: 340
+    env:
+      LIBRARY_PATH: /opt/homebrew/opt/icu4c/lib
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        path: robotraconteur
+    - name: brew
+      run: brew install swig boost openssl googletest icu4c coreutils
+    - uses: actions/setup-python@v7
+      id: python3
+      with:
+        python-version: '3.14'
+        architecture: arm64
+    - name: pip3
+      run: |
+        "${{ steps.python3.outputs.python-path }}" -m pip install numpy setuptools wheel pytest
+        "${{ steps.python3.outputs.python-path }}" -VV
+    - name: configure
+      run: >
+        cmake -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release
+        -DBUILD_GEN=OFF -DBUILD_TESTING=OFF -DBUILD_DOCUMENTATION=OFF
+        -DBUILD_PYTHON3=ON -DBUILD_PYTHON3_WHEEL=OFF -DBUILD_PYTHON=OFF -DBUILD_JAVA=OFF
+        -DBoost_USE_STATIC_LIBS=ON -DOPENSSL_USE_STATIC_LIBS=ON
+        -DPYTHON3_EXECUTABLE="${{ steps.python3.outputs.python-path }}"
+        -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+        -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl
+        -S robotraconteur -B build
+    - name: build
+      run: cmake --build build --config Release -j 4
+    - name: loop pytest until failure
+      env:
+        PY: ${{ steps.python3.outputs.python-path }}
+        MODE: ${{ matrix.mode }}
+      run: |
+        export PYTHONPATH="$GITHUB_WORKSPACE/build/out/Python3:$GITHUB_WORKSPACE/robotraconteur/test/python"
+        T="$GITHUB_WORKSPACE/robotraconteur/test/python"
+        if [ "$MODE" = full-malloc-debug ]; then
+          # Python allocator guard bytes, and libmalloc fills freed/new blocks so a stale pointer reads 0x55/0xaa
+          export PYTHONMALLOC=debug MallocScribble=1 MallocPreScribble=1
+        fi
+        cd "$T"
+        start=$SECONDS
+        i=0
+        # Stop with ~20 minutes of the job left; a hung session is aborted so faulthandler dumps its threads
+        while [ $((SECONDS - start)) -lt 18000 ]; do
+          i=$((i + 1))
+          echo "=== iteration $i ($((SECONDS - start)) s)"
+          set +e
+          gtimeout --signal=ABRT --kill-after=30 900 "$PY" -X faulthandler -m pytest -p no:cacheprovider -q "$T" > "$RUNNER_TEMP/iter.log" 2>&1
+          rc=$?
+          set -e
+          if [ $rc -ne 0 ]; then
+            cat "$RUNNER_TEMP/iter.log"
+            cp "$RUNNER_TEMP/iter.log" "$GITHUB_WORKSPACE/failure.log"
+            echo "::error::pytest failed on iteration $i with exit code $rc after $((SECONDS - start)) s"
+            exit 1
+          fi
+          tail -n 1 "$RUNNER_TEMP/iter.log"
+        done
+        echo "No failure in $i iterations"
+    - name: crash reports
+      if: failure()
+      run: |
+        mkdir -p crash
+        cp ~/Library/Logs/DiagnosticReports/*Python* crash/ 2>/dev/null || true
+        cp failure.log crash/ 2>/dev/null || true
+        ls -la crash
+    - name: upload failure
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: repro-${{ matrix.mode }}
+        path: crash/*
+        retention-days: 7
