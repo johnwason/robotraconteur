@@ -23,6 +23,7 @@ Welcome to Robot Raconteur Python's documentation!
    tutorial/Authentication
    tutorial/ObjectLocks
    tutorial/TimeCritical
+   tutorial/GarbageCollection
    tutorial/ForwardCompatibility
    tutorial/MemberModifiers
    tutorial/Async

@@ -44,7 +44,7 @@ if (sys.version_info > (3, 5)):
     import asyncio
 
 # cSpell: ignore subdtype, ascontiguousarray, odef, outerm, innerep, rrmultidim, rrinnerstub
-# cSpell: ignore destrrarray, innerw, outerw, tdims
+# cSpell: ignore destrrarray, innerw, outerw, tdims, rrmembers
 
 _traceback_requested = str(os.environ.get('ROBOTRACONTEUR_PYTHON_TRACEBACK_PRINT_EXC', "0")
                            ).lower() in ("1", "true", "yes", "on")
@@ -464,6 +464,144 @@ def ArrayToNamedArray(a, named_array_dt):
 
 _init_stub_lock = threading.Lock()
 
+# Client stub classes are cached weakly, like the structure classes (see RobotRaconteurPythonDataTypes). Every Python
+# class is a reference cycle, so a class created for each stub would leak when the garbage collector is disabled. The
+# classes and the cache keys only contain names and flags. Everything that belongs to a connection is in the stub.
+# _init_stub_lock must be held to use the cache.
+# (object name, member signatures) -> class
+_stub_type_cache = weakref.WeakValueDictionary()
+
+
+def _stub_property_accessors(name):
+    def fget(self): return stub_getproperty(self.rrinnerstub, name, self._rrmembers[name][0])
+
+    def fset(self, value): return stub_setproperty(
+        self.rrinnerstub, name, self._rrmembers[name][0], value)
+
+    def async_fget(self, handler, timeout=RobotRaconteurPython.RR_TIMEOUT_INFINITE): return stub_async_getproperty(
+        self.rrinnerstub, name, self._rrmembers[name][0], handler, timeout)
+
+    def async_fset(self, value, handler, timeout=RobotRaconteurPython.RR_TIMEOUT_INFINITE): return stub_async_setproperty(
+        self.rrinnerstub, name, self._rrmembers[name][0], value, handler, timeout)
+
+    return {name: property(fget, fset), 'async_get_' + name: async_fget, 'async_set_' + name: async_fset}
+
+
+def _stub_function_accessors(name, call, async_call_):
+    def f(self, *args): return call(self.rrinnerstub, name, self._rrmembers[name][0], *args)
+
+    def async_f(self, *args): return async_call_(self.rrinnerstub, name, self._rrmembers[name][0], *args)
+
+    return {name: f, 'async_' + name: async_f}
+
+
+def _stub_objref_accessors(name, indexed):
+    if indexed:
+        def f(self, index): return stub_objref(self.rrinnerstub, name, index)
+
+        def async_f(self, index, handler, timeout=RobotRaconteurPython.RR_TIMEOUT_INFINITE): return stub_async_objref(
+            self.rrinnerstub, name, index, handler, timeout)
+    else:
+        def f(self): return stub_objref(self.rrinnerstub, name)
+
+        def async_f(self, handler, timeout=RobotRaconteurPython.RR_TIMEOUT_INFINITE): return stub_async_objref(
+            self.rrinnerstub, name, None, handler, timeout)
+
+    return {'get_' + name: f, 'async_get_' + name: async_f}
+
+
+def _stub_event_accessors(name):
+    def fget(self): return self._rrmembers[name][1]
+
+    def fset(self, value):
+        if (value is not self._rrmembers[name][1]):
+            raise RuntimeError("Invalid operation")
+    return {name: property(fget, fset)}
+
+
+def _stub_object_accessors(name):
+    # Pipes, callbacks, wires, and memories
+    def fget(self): return self._rrmembers[name][1]
+    return {name: property(fget)}
+
+
+def _stub_member_accessors(name, kind):
+    if kind == "property":
+        return _stub_property_accessors(name)
+    if kind == "function":
+        return _stub_function_accessors(name, stub_functioncall, stub_async_functioncall)
+    if kind == "function_void":
+        return _stub_function_accessors(name, stub_functioncallvoid, stub_async_functioncallvoid)
+    if kind == "function_generator":
+        return _stub_function_accessors(name, stub_functioncallgenerator, stub_async_functioncallgenerator)
+    if kind == "objref":
+        return _stub_objref_accessors(name, False)
+    if kind == "objref_indexed":
+        return _stub_objref_accessors(name, True)
+    if kind == "event":
+        return _stub_event_accessors(name)
+    return _stub_object_accessors(name)
+
+
+def _get_stub_class(name, members):
+    key = (name, members)
+    cls = _stub_type_cache.get(key)
+    if cls is None:
+        mdict = {"__slots__": []}
+        for member_name, kind in members:
+            mdict.update(_stub_member_accessors(member_name, kind))
+        cls = type(name, (ServiceStub,), mdict)
+        _stub_type_cache[key] = cls
+    return cls
+
+
+def _new_stub_memory(stub, m):
+    is_array = m.Type.ArrayType == RobotRaconteurPython.DataTypes_ArrayTypes_array
+    if (RobotRaconteurPython.IsTypeNumeric(m.Type.Type)):
+        if is_array:
+            return ArrayMemoryClient(stub.GetArrayMemory(m.Name))
+        return MultiDimArrayMemoryClient(stub.GetMultiDimArrayMemory(m.Name))
+
+    node = stub.RRGetNode()
+    memory_rr_type = RobotRaconteurPython._GetNamedTypeEntryType(m.Type, stub, node)
+    if (memory_rr_type == RobotRaconteurPython.DataTypes_pod_t):
+        if is_array:
+            return PodArrayMemoryClient(stub.GetPodArrayMemory(m.Name), m.Type, stub, node)
+        return PodMultiDimArrayMemoryClient(stub.GetPodMultiDimArrayMemory(m.Name), m.Type, stub, node)
+
+    assert memory_rr_type == RobotRaconteurPython.DataTypes_namedarray_t
+    if is_array:
+        return NamedArrayMemoryClient(stub.GetNamedArrayMemory(m.Name), m.Type, stub, node)
+    return NamedMultiDimArrayMemoryClient(stub.GetNamedMultiDimArrayMemory(m.Name), m.Type, stub, node)
+
+
+def _init_stub_member(stub, m):
+    # Returns the kind of the member, and the object that represents it in the stub, if any. Pipes and wires are given
+    # the inner stub: a reference to the outer stub, which holds them, would be a cycle.
+    if (isinstance(m, RobotRaconteurPython.PropertyDefinition)):
+        return "property", None
+    if (isinstance(m, RobotRaconteurPython.FunctionDefinition)):
+        if (m.IsGenerator()):
+            return "function_generator", None
+        if (m.ReturnType.Type == RobotRaconteurPython.DataTypes_void_t):
+            return "function_void", None
+        return "function", None
+    if (isinstance(m, RobotRaconteurPython.EventDefinition)):
+        return "event", EventHook()
+    if (isinstance(m, RobotRaconteurPython.ObjRefDefinition)):
+        if (m.ArrayType != RobotRaconteurPython.DataTypes_ArrayTypes_none or m.ContainerType != RobotRaconteurPython.DataTypes_ContainerTypes_none):
+            return "objref_indexed", None
+        return "objref", None
+    if (isinstance(m, RobotRaconteurPython.PipeDefinition)):
+        return "object", Pipe(stub.GetPipe(m.Name), stub)
+    if (isinstance(m, RobotRaconteurPython.CallbackDefinition)):
+        return "object", CallbackClient()
+    if (isinstance(m, RobotRaconteurPython.WireDefinition)):
+        return "object", Wire(stub.GetWire(m.Name), stub)
+    if (isinstance(m, RobotRaconteurPython.MemoryDefinition)):
+        return "object", _new_stub_memory(stub, m)
+    raise RobotRaconteurPythonError.ServiceException("Unknown member type: " + m.Name)
+
 
 def InitStub(stub):
     with _init_stub_lock:
@@ -471,187 +609,19 @@ def InitStub(stub):
         if (old_stub is not None):
             return old_stub
         odef = stub.RR_objecttype
-        mdict = {}
 
+        members = {}
+        signature = []
         for i in range(len(odef.Members)):
             m = odef.Members[i]
-            if (isinstance(m, RobotRaconteurPython.PropertyDefinition)):
-                def inner_prop(m1):
-                    def fget(self): return stub_getproperty(stub, m1.Name, m1)
-                    def fset(self, value): return stub_setproperty(
-                        stub, m1.Name, m1, value)
-                    return property(fget, fset)
-                p1 = inner_prop(m)
+            kind, member_obj = _init_stub_member(stub, m)
+            members[m.Name] = (m, member_obj)
+            signature.append((m.Name, kind))
 
-                mdict[m.Name] = p1
-
-                def inner_async_prop(m1):
-                    def fget(self, handler, timeout=RobotRaconteurPython.RR_TIMEOUT_INFINITE): return stub_async_getproperty(
-                        stub, m1.Name, m1, handler, timeout)
-
-                    def fset(self, value, handler, timeout=RobotRaconteurPython.RR_TIMEOUT_INFINITE): return stub_async_setproperty(
-                        stub, m1.Name, m1, value, handler, timeout)
-                    return fget, fset
-                p1_async = inner_async_prop(m)
-
-                mdict['async_get_' + m.Name] = p1_async[0]
-                mdict['async_set_' + m.Name] = p1_async[1]
-
-            if (isinstance(m, RobotRaconteurPython.FunctionDefinition)):
-                def inner_func(m1):
-                    if (not m1.IsGenerator()):
-                        if (m1.ReturnType.Type == RobotRaconteurPython.DataTypes_void_t):
-                            f = lambda self, * \
-                                args: stub_functioncallvoid(
-                                    stub, m1.Name, m1, *args)
-                        else:
-                            f = lambda self, * \
-                                args: stub_functioncall(stub, m1.Name, m1, *args)
-                        return f
-                    else:
-                        return lambda self, *args: stub_functioncallgenerator(stub, m1.Name, m1, *args)
-                f1 = inner_func(m)
-                mdict[m.Name] = f1
-
-                def inner_async_func(m1):
-                    if not m1.IsGenerator():
-                        if (m1.ReturnType.Type == RobotRaconteurPython.DataTypes_void_t):
-                            f = lambda self, * \
-                                args: stub_async_functioncallvoid(
-                                    stub, m1.Name, m1, *args)
-                        else:
-                            f = lambda self, * \
-                                args: stub_async_functioncall(
-                                    stub, m1.Name, m1, *args)
-                        return f
-                    else:
-                        return lambda self, *args: stub_async_functioncallgenerator(stub, m1.Name, m1, *args)
-
-                f1_async = inner_async_func(m)
-                mdict['async_' + m.Name] = f1_async
-
-            if (isinstance(m, RobotRaconteurPython.EventDefinition)):
-                def new_evt_hook():
-                    evt = EventHook()
-                    def fget(self): return evt
-
-                    def fset(self, value):
-                        if (value is not evt):
-                            raise RuntimeError("Invalid operation")
-                    return property(fget, fset)
-                mdict[m.Name] = new_evt_hook()
-
-            if (isinstance(m, RobotRaconteurPython.ObjRefDefinition)):
-                def inner_objref(m1):
-                    if (m1.ArrayType != RobotRaconteurPython.DataTypes_ArrayTypes_none or m1.ContainerType != RobotRaconteurPython.DataTypes_ContainerTypes_none):
-                        def f(self, index): return stub_objref(
-                            stub, m1.Name, index)
-                    else:
-                        def f(self): return stub_objref(stub, m1.Name)
-                    return f
-                f1 = inner_objref(m)
-                mdict['get_%s' % m.Name] = f1
-
-                def inner_async_objref(m1):
-                    if (m1.ArrayType != RobotRaconteurPython.DataTypes_ArrayTypes_none or m1.ContainerType != RobotRaconteurPython.DataTypes_ContainerTypes_none):
-                        def f(self, index, handler, timeout=RobotRaconteurPython.RR_TIMEOUT_INFINITE): return stub_async_objref(
-                            stub, m1.Name, index, handler, timeout)
-                    else:
-                        def f(self, handler, timeout=RobotRaconteurPython.RR_TIMEOUT_INFINITE): return stub_async_objref(
-                            stub, m1.Name, None, handler, timeout)
-                    return f
-                f1 = inner_async_objref(m)
-                mdict['async_get_%s' % m.Name] = f1
-
-            if (isinstance(m, RobotRaconteurPython.PipeDefinition)):
-                def inner_pipe(m1):
-                    innerp = stub.GetPipe(m1.Name)
-                    outerp = Pipe(innerp)
-                    def fget(self): return outerp
-                    return property(fget)
-                p2 = inner_pipe(m)
-                mdict[m.Name] = p2
-
-            if (isinstance(m, RobotRaconteurPython.CallbackDefinition)):
-                def new_cb_client():
-                    cb = CallbackClient()
-                    def fget(self): return cb
-                    return property(fget)
-                mdict[m.Name] = new_cb_client()
-
-            if (isinstance(m, RobotRaconteurPython.WireDefinition)):
-                def inner_wire(m1):
-                    innerw = stub.GetWire(m1.Name)
-                    outerw = Wire(innerw)
-                    def fget(self): return outerw
-                    return property(fget)
-                w = inner_wire(m)
-                mdict[m.Name] = w
-
-            if (isinstance(m, RobotRaconteurPython.MemoryDefinition)):
-                if (RobotRaconteurPython.IsTypeNumeric(m.Type.Type)):
-                    def inner_memory(m1):
-                        if (m.Type.ArrayType == RobotRaconteurPython.DataTypes_ArrayTypes_array):
-                            outerm = ArrayMemoryClient(
-                                stub.GetArrayMemory(m1.Name))
-                        else:
-                            outerm = MultiDimArrayMemoryClient(
-                                stub.GetMultiDimArrayMemory(m1.Name))
-
-                        def fget(self): return outerm
-                        return property(fget)
-                    mem = inner_memory(m)
-                    mdict[m.Name] = mem
-                else:
-                    memory_rr_type = RobotRaconteurPython._GetNamedTypeEntryType(
-                        m.Type, stub, stub.RRGetNode())
-                    if (memory_rr_type == RobotRaconteurPython.DataTypes_pod_t):
-                        def inner_memory(m1):
-                            if (m.Type.ArrayType == RobotRaconteurPython.DataTypes_ArrayTypes_array):
-                                pass
-                                outerm = PodArrayMemoryClient(stub.GetPodArrayMemory(
-                                    m1.Name), m.Type, stub, stub.RRGetNode())
-                            else:
-                                outerm = PodMultiDimArrayMemoryClient(
-                                    stub.GetPodMultiDimArrayMemory(m1.Name), m.Type, stub, stub.RRGetNode())
-                                pass
-
-                            def fget(self): return outerm
-                            return property(fget)
-                        mem = inner_memory(m)
-                        mdict[m.Name] = mem
-                    elif (memory_rr_type == RobotRaconteurPython.DataTypes_namedarray_t):
-                        def inner_memory(m1):
-                            if (m.Type.ArrayType == RobotRaconteurPython.DataTypes_ArrayTypes_array):
-                                pass
-                                outerm = NamedArrayMemoryClient(stub.GetNamedArrayMemory(
-                                    m1.Name), m.Type, stub, stub.RRGetNode())
-                            else:
-                                outerm = NamedMultiDimArrayMemoryClient(
-                                    stub.GetNamedMultiDimArrayMemory(m1.Name), m.Type, stub, stub.RRGetNode())
-                                pass
-
-                            def fget(self): return outerm
-                            return property(fget)
-                        mem = inner_memory(m)
-                        mdict[m.Name] = mem
-                    else:
-                        assert False
-
-        mdict["__slots__"] = ["rrinnerstub", "rrlock"]
-        outerstub_type = type(str(odef.Name), (ServiceStub,), mdict)
-        outerstub = outerstub_type()
-
-        for i in range(len(odef.Members)):
-            m = odef.Members[i]
-
-            if (isinstance(m, RobotRaconteurPython.PipeDefinition)):
-                p = getattr(outerstub, m.Name)
-                p._obj = outerstub
-
-            if (isinstance(m, RobotRaconteurPython.WireDefinition)):
-                w = getattr(outerstub, m.Name)
-                w._obj = outerstub
+        outerstub = _get_stub_class(str(odef.Name), tuple(signature))()
+        outerstub.rrinnerstub = stub
+        outerstub.rrlock = threading.RLock()
+        outerstub._rrmembers = members
 
         director = WrappedServiceStubDirectorPython(outerstub, stub)
         # Add it to the object heap before passing it on: the stub can release the director from another thread as
@@ -660,8 +630,6 @@ def InitStub(stub):
 
         stub.SetPyStub(outerstub)
 
-        outerstub.rrinnerstub = stub
-        outerstub.rrlock = threading.RLock()
         return outerstub
 
 
@@ -903,7 +871,8 @@ class WrappedServiceStubDirectorPython(RobotRaconteurPython.WrappedServiceStubDi
 
 
 class ServiceStub(object):
-    __slots__ = ["rrinnerstub", "rrlock", "__weakref__"]
+    # _rrmembers: member name -> (member definition, Pipe, Wire, EventHook, CallbackClient, memory client, or None)
+    __slots__ = ["rrinnerstub", "rrlock", "_rrmembers", "__weakref__"]
 
     def RRGetNode(self):
         return self.rrinnerstub.RRGetNode()
